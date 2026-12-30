@@ -32,6 +32,8 @@ pub struct OverlayConfig {
     pub fsync: bool,
     pub fast_ino_check: bool,
     pub writeback: bool,
+    /// Copy a lower file up on the first modification instead of on open.
+    pub lazy_copyup: bool,
     pub disable_xattrs: bool,
 
     pub squash_to_uid: Option<u32>,
@@ -74,6 +76,7 @@ impl Default for OverlayConfig {
             fsync: true,
             fast_ino_check: false,
             writeback: true,
+            lazy_copyup: false,
             disable_xattrs: false,
             squash_to_uid: None,
             squash_to_gid: None,
@@ -308,6 +311,12 @@ fn parse_single_option(opt: &str, config: &mut OverlayConfig) -> Result<(), Stri
                     .map_err(|_| format!("invalid writeback value: {}", value))?
                     != 0;
             }
+            "lazy_copyup" => {
+                config.lazy_copyup = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid lazy_copyup value: {}", value))?
+                    != 0;
+            }
             "noxattrs" => {
                 config.disable_xattrs = value
                     .parse::<i32>()
@@ -450,6 +459,7 @@ fn print_help(program: &str) {
     );
     println!("    -o xino=off|auto|on        NFS file handles mode");
     println!("    -o volatile                disable fsync");
+    println!("    -o lazy_copyup=0|1         copy up on first write, not on open (default: 0)");
     println!("    -o plugins=PATH            plugin shared objects");
     println!("    -f                         foreground mode");
     println!("    -d, --debug                debug mode");
@@ -532,6 +542,18 @@ mod tests {
         ];
         let config = parse_args(&args).unwrap();
         assert_eq!(config.nfs_filehandles, 1);
+    }
+
+    #[test]
+    fn test_parse_args_lazy_copyup() {
+        let parse = |opts: &str| {
+            let mut config = OverlayConfig::default();
+            parse_option_string(opts, &mut config).map(|()| config.lazy_copyup)
+        };
+        assert_eq!(parse("lowerdir=/a"), Ok(false));
+        assert_eq!(parse("lazy_copyup=1"), Ok(true));
+        assert_eq!(parse("lazy_copyup=0"), Ok(false));
+        assert!(parse("lazy_copyup=yes").is_err());
     }
 
     #[test]

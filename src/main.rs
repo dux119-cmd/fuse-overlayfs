@@ -10,6 +10,7 @@ mod copyup;
 mod datasource;
 mod direct;
 mod error;
+mod handle;
 mod layer;
 mod mapping;
 mod node;

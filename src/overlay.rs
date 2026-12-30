@@ -13,6 +13,7 @@
 use crate::config::OverlayConfig;
 use crate::datasource::{self, StatOverrideMode};
 use crate::error::{FsError, FsResult};
+use crate::handle::{LowerHandles, LowerOrigin, OpenFile};
 use crate::layer::OvlLayer;
 use crate::mapping::{self, OverflowIds};
 use crate::node::{self, InodeKey, InodeTable, NodeArena, NodeId, OvlNode};
@@ -100,7 +101,7 @@ pub struct OverlayFs {
     config: OverlayConfig,
     inner: RwLock<OverlayInner>,
     /// Open file handles, separated from inner for concurrent I/O.
-    open_files: RwLock<FxHashMap<u64, Arc<OwnedFd>>>,
+    open_files: RwLock<FxHashMap<u64, Arc<OpenFile>>>,
     next_fh: AtomicU64,
     /// Open directory handles, separated from inner for concurrent readdir.
     open_dirs: RwLock<FxHashMap<u64, Arc<DirHandle>>>,
@@ -133,6 +134,8 @@ struct OverlayInner {
     /// by the (ino, dev) of the file on disk. One file can have several
     /// inode table entries, e.g. after a copy-up and a link.
     hidden_links: FxHashMap<InodeKey, usize>,
+    /// Handles to move to the upper layer on copy-up (lazy_copyup only).
+    lower_handles: LowerHandles,
 }
 
 struct DirHandle {
@@ -179,6 +182,7 @@ impl OverlayFs {
                 can_mknod: std::env::var("FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT").is_err(),
                 sync_copyup,
                 hidden_links: FxHashMap::default(),
+                lower_handles: LowerHandles::default(),
             }),
             open_files: RwLock::new(FxHashMap::default()),
             next_fh: AtomicU64::new(1),
@@ -197,8 +201,12 @@ impl OverlayFs {
 
     /// Allocate a file handle and store the fd.
     fn alloc_fh(&self, fd: OwnedFd) -> u64 {
+        self.insert_file(Arc::new(OpenFile::new(fd)))
+    }
+
+    fn insert_file(&self, file: Arc<OpenFile>) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.open_files.write().insert(fh, Arc::new(fd));
+        self.open_files.write().insert(fh, file);
         fh
     }
 
@@ -211,7 +219,25 @@ impl OverlayFs {
 
     /// Get a clone of an open file's Arc<OwnedFd>.
     fn get_file(&self, fh: u64) -> Option<Arc<OwnedFd>> {
-        self.open_files.read().get(&fh).cloned()
+        self.open_files.read().get(&fh).map(|f| f.fd())
+    }
+
+    fn is_on_lower(&self, fh: u64) -> bool {
+        self.open_files
+            .read()
+            .get(&fh)
+            .is_some_and(|f| f.lower_origin().is_some())
+    }
+
+    /// Like `get_file`, for operations that modify the file: a handle still on
+    /// a lower layer is copied up first.
+    fn get_file_for_write(&self, fh: u64) -> FsResult<Arc<OwnedFd>> {
+        let file = self.open_files.read().get(&fh).cloned();
+        let file = file.ok_or(FsError(libc::EBADF))?;
+        if let Some(origin) = file.lower_origin() {
+            self.inner.write().get_node_up(origin.node_id)?;
+        }
+        Ok(file.fd())
     }
 
     /// Try to open a file with FUSE passthrough; fall back to normal open.
@@ -226,11 +252,6 @@ impl OverlayFs {
         may_passthrough: bool,
         reply: ReplyOpen,
     ) {
-        let mut fuse_flags = FopenFlags::empty();
-        if self.config.timeout > 0.0 {
-            fuse_flags |= FopenFlags::FOPEN_KEEP_CACHE;
-        }
-
         if may_passthrough && self.passthrough_enabled.load(Ordering::Relaxed) {
             // Check if we already have a BackingId for this inode (concurrent open).
             // Use a single write lock to avoid TOCTOU race with concurrent release().
@@ -241,7 +262,9 @@ impl OverlayFs {
                     let backing_id = Arc::clone(backing_id);
                     *count += 1;
                     drop(backings);
-                    self.open_files.write().insert(fh, Arc::new(fd));
+                    self.open_files
+                        .write()
+                        .insert(fh, Arc::new(OpenFile::new(fd)));
                     self.fh_to_ino.write().insert(fh, ino);
                     debug!("open: reusing passthrough for fh={}, ino={}", fh, ino);
                     // FOPEN_KEEP_CACHE is incompatible with passthrough
@@ -265,7 +288,9 @@ impl OverlayFs {
                         let existing_id = Arc::clone(existing_id);
                         *count += 1;
                         drop(backings);
-                        self.open_files.write().insert(fh, Arc::new(fd));
+                        self.open_files
+                            .write()
+                            .insert(fh, Arc::new(OpenFile::new(fd)));
                         self.fh_to_ino.write().insert(fh, ino);
                         debug!(
                             "open: race resolved, reusing passthrough for fh={}, ino={}",
@@ -275,7 +300,9 @@ impl OverlayFs {
                     } else {
                         backings.insert(ino, (Arc::clone(&backing_id), 1));
                         drop(backings);
-                        self.open_files.write().insert(fh, Arc::new(fd));
+                        self.open_files
+                            .write()
+                            .insert(fh, Arc::new(OpenFile::new(fd)));
                         self.fh_to_ino.write().insert(fh, ino);
                         debug!("open: using passthrough for fh={}, ino={}", fh, ino);
                         reply.opened_passthrough(FileHandle(fh), FopenFlags::empty(), &backing_id);
@@ -292,7 +319,15 @@ impl OverlayFs {
         }
 
         let fh = self.alloc_fh(fd);
-        reply.opened(FileHandle(fh), fuse_flags);
+        reply.opened(FileHandle(fh), self.open_reply_flags());
+    }
+
+    fn open_reply_flags(&self) -> FopenFlags {
+        if self.config.timeout > 0.0 {
+            FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            FopenFlags::empty()
+        }
     }
 
     /// Common implementation for unlink and rmdir.
@@ -1468,17 +1503,21 @@ impl OverlayInner {
             .get(&node_id)
             .ok_or(FsError(libc::ENOENT))?
             .layer_idx;
-        if layer_idx == 0 && !self.layer(0)?.low {
-            return Ok(());
+        if layer_idx != 0 || self.layer(0)?.low {
+            crate::copyup::copyup(
+                &self.layers,
+                &mut self.nodes,
+                node_id,
+                self.workdir_fd,
+                &mut self.wd_counter,
+                self.sync_copyup,
+            )?;
         }
-        crate::copyup::copyup(
-            &self.layers,
-            &mut self.nodes,
-            node_id,
-            self.workdir_fd,
-            &mut self.wd_counter,
-            self.sync_copyup,
-        )
+        let path = self.node_path(node_id);
+        let upper = self.upper()?;
+        self.lower_handles.move_to_upper(node_id, |flags| {
+            Ok(upper.ds.openat(&path, flags, 0)?.into_owned())
+        })
     }
 
     /// Hide a node: move it to workdir and create whiteout if needed.
@@ -2711,6 +2750,14 @@ impl Filesystem for OverlayFs {
                 return;
             }
 
+            // The replaced file can no longer be copied up by path afterwards.
+            if inner.lower_handles.has_writer(dst_id)
+                && let Err(e) = inner.get_node_up(dst_id)
+            {
+                reply.error(Errno::from_i32(e.0));
+                return;
+            }
+
             if flags & 2 == 0
                 && let Some(node) = inner.nodes.get(&dst_id)
                 && node.is_dir()
@@ -3060,7 +3107,10 @@ impl Filesystem for OverlayFs {
             let layer_idx = node.layer_idx;
             let is_low = inner.layers.get(layer_idx).map(|l| l.low).unwrap_or(false);
 
-            if !needs_write || !is_low {
+            let track = self.config.lazy_copyup && is_low && inner.upper_layer().is_some();
+            let defer = track && needs_write && (flags_raw & libc::O_TRUNC) == 0;
+
+            if !needs_write || !is_low || defer {
                 // No copy-up needed: open directly under read lock
                 let path = inner.node_path(node_id);
                 let layer = match inner.layer(layer_idx) {
@@ -3070,7 +3120,13 @@ impl Filesystem for OverlayFs {
                         return;
                     }
                 };
-                match layer.ds.openat(&path, open_flags, 0o700) {
+                // A deferred handle is read-only until the file is copied up.
+                let layer_flags = if defer {
+                    (open_flags & !(libc::O_ACCMODE | libc::O_APPEND)) | libc::O_RDONLY
+                } else {
+                    open_flags
+                };
+                match layer.ds.openat(&path, layer_flags, 0o700) {
                     Ok(safe_fd) => {
                         let owned_fd = safe_fd.into_owned();
                         if (flags_raw & libc::O_TRUNC) != 0 {
@@ -3078,11 +3134,26 @@ impl Filesystem for OverlayFs {
                                 let _ = notifier.inval_inode(INodeNo(ino), -1, 0);
                             }
                         }
+                        if track {
+                            let origin = LowerOrigin {
+                                node_id,
+                                flags: open_flags & !(libc::O_CREAT | libc::O_EXCL | libc::O_TRUNC),
+                            };
+                            let file = Arc::new(OpenFile::on_lower(owned_fd, origin));
+                            // Under the read lock, so no copy-up can be missed.
+                            inner.lower_handles.register(&file);
+                            drop(inner);
+                            let fh = self.insert_file(file);
+                            reply.opened(FileHandle(fh), self.open_reply_flags());
+                            return;
+                        }
                         let may_passthrough = inner.may_passthrough(node_id);
                         drop(inner);
                         self.reply_open_maybe_passthrough(ino, owned_fd, may_passthrough, reply);
                         return;
                     }
+                    // Fall back to the eager copy-up below.
+                    Err(_) if defer => {}
                     Err(e) => {
                         reply.error(Errno::from_i32(e.0));
                         return;
@@ -3182,9 +3253,9 @@ impl Filesystem for OverlayFs {
     ) {
         let fh = u64::from(fh);
         debug!("write(fh={}, offset={}, size={})", fh, offset, data.len());
-        match self.get_file(fh) {
-            None => reply.error(Errno::EBADF),
-            Some(fd) => {
+        match self.get_file_for_write(fh) {
+            Err(e) => reply.error(Errno::from_i32(e.0)),
+            Ok(fd) => {
                 let raw_fd = fd.as_raw_fd();
 
                 // For writepage (cache flush), preserve setuid/setgid bits.
@@ -3660,7 +3731,9 @@ impl Filesystem for OverlayFs {
                             self.inode_backings
                                 .write()
                                 .insert(fuse_ino, (Arc::clone(&backing_id), 1));
-                            self.open_files.write().insert(fh, Arc::new(owned_fd));
+                            self.open_files
+                                .write()
+                                .insert(fh, Arc::new(OpenFile::new(owned_fd)));
                             self.fh_to_ino.write().insert(fh, fuse_ino);
                             // FOPEN_KEEP_CACHE is incompatible with passthrough
                             reply.created_passthrough(
@@ -3912,6 +3985,11 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::ENOSYS);
             return;
         }
+        // Nothing was written, and lower filesystems may not support fsync.
+        if self.is_on_lower(fh) {
+            reply.ok();
+            return;
+        }
         match self.get_file(fh) {
             Some(fd) => {
                 let result = if datasync {
@@ -4008,9 +4086,9 @@ impl Filesystem for OverlayFs {
             "fallocate(fh={}, offset={}, length={}, mode={})",
             fh, offset, length, mode
         );
-        match self.get_file(fh) {
-            None => reply.error(Errno::EBADF),
-            Some(fd) => {
+        match self.get_file_for_write(fh) {
+            Err(e) => reply.error(Errno::from_i32(e.0)),
+            Ok(fd) => {
                 match crate::sys::fs::fallocate(fd.as_raw_fd(), mode, offset as i64, length as i64)
                 {
                     Err(e) => reply.error(Errno::from_i32(e.0)),
@@ -4062,14 +4140,14 @@ impl Filesystem for OverlayFs {
             "copy_file_range(fh_in={}, fh_out={}, len={})",
             fh_in, fh_out, len
         );
-        let fd_in = match self.get_file(fh_in) {
-            Some(f) => f,
-            None => {
-                reply.error(Errno::EBADF);
+        let fd_out = match self.get_file_for_write(fh_out) {
+            Ok(f) => f,
+            Err(e) => {
+                reply.error(Errno::from_i32(e.0));
                 return;
             }
         };
-        let fd_out = match self.get_file(fh_out) {
+        let fd_in = match self.get_file(fh_in) {
             Some(f) => f,
             None => {
                 reply.error(Errno::EBADF);

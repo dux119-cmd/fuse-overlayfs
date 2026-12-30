@@ -63,6 +63,20 @@ any directory is 1.
 **-o noacl**
 :   Disable ACL support in the FUSE file system.
 
+**-o lazy_copyup**=**0**|**1**
+:   When set to 1, opening a lower-layer file for writing does not copy it to
+the upper layer. It is copied on the first modification: a write, truncate,
+fallocate, or the write-back of a shared mapping. It is also copied by
+operations that always copy up, such as chmod, rename or unlink. The default
+is 0.
+
+When the writeback cache is in use (passthrough unavailable) the copy happens when the kernel writes
+the data back, at the latest on fsync or close. Errors such as `ENOSPC` are
+therefore reported there, or otherwise by write itself,, instead of
+by open. For shared mappings use msync to see such errors. Opening with
+`O_TRUNC` copies up immediately, as does an open whose lower file cannot be
+opened for reading.
+
 **-o auto_unmount**
 :   Automatically unmount the filesystem when the fuse-overlayfs process exits.
 This option requires **allow_other** or **allow_root**. For unprivileged users,
