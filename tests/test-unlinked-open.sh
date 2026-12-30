@@ -1,6 +1,6 @@
 #!/bin/bash
-# Operations through an fd must keep working after its file is unlinked,
-# with and without the writeback cache.
+# Operations through an fd must keep working after its file is unlinked
+# or replaced by a rename, with and without the writeback cache.
 
 set -euo pipefail
 
@@ -26,6 +26,10 @@ def read(path):
 
 def unlink(path):
     os.unlink(path)
+
+def replace(path):
+    write("merged/new", b"other")
+    os.rename("merged/new", path)
 
 def check(remove, origin):
     path = f"merged/{origin}-{remove.__name__}"
@@ -56,7 +60,7 @@ def check(remove, origin):
         assert os.stat(path).st_mode & 0o777 != 0o400
     os.close(fd)
 
-for remove in (unlink,):
+for remove in (unlink, replace):
     for origin in ("lower", "upper"):
         check(remove, origin)
 PY
@@ -66,6 +70,7 @@ for writeback in 0 1; do
     rm -rf lower upper workdir merged
     mkdir lower upper workdir merged
     printf aaaa > lower/lower-unlink
+    printf aaaa > lower/lower-replace
     # passthrough would turn the writeback cache off
     FUSE_OVERLAYFS_NO_PASSTHROUGH=1 fuse-overlayfs \
         -o "lowerdir=lower,upperdir=upper,workdir=workdir,timeout=0,writeback=$writeback" merged
